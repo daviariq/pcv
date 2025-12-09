@@ -1,0 +1,579 @@
+import pygame
+import cv2
+import numpy as np
+import threading
+import os
+import sys
+from tensorflow.keras.models import load_model 
+import json
+import random
+
+# --- KONSTANTA & INISIALISASI ---
+pygame.init()
+
+# RESOLUSI FINAL (626x417)
+SCREEN_WIDTH = 626
+SCREEN_HEIGHT = 417
+
+CARD_NAME_TO_INT = {}
+suits = ['clubs', 'diamonds', 'hearts', 'spades']
+ranks = ['ace', 'two', 'three', 'four', 'five', 'six', 'seven',
+         'eight', 'nine', 'ten', 'jack', 'queen', 'king']
+
+for suit in suits:
+    for i, rank in enumerate(ranks, start=1):
+        card_name = f"{rank} of {suit}"
+        CARD_NAME_TO_INT[card_name] = i
+
+# Pengaturan Layar
+screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+pygame.display.set_caption("punyadaping - 5024231075") 
+
+# Font (Disesuaikan agar proporsional di resolusi kecil)
+font = pygame.font.SysFont("Arial", 30)
+small_font = pygame.font.SysFont("Arial", 18)
+title_font = pygame.font.SysFont("Arial", 50, bold=True)
+
+
+# --- FUNGSI BANTU IMAGE/MODEL ---
+
+def preprocess_card(card_image):
+    """Preprocess the card image for model prediction."""
+    img = cv2.resize(card_image, (224, 224))
+    img = np.expand_dims(img, axis=0)
+    img = img / 255.0
+    return img
+
+def load_card_image(card_name, width=70, height=100):
+    """Load and resize card image from the CardLists directory."""
+    card_path = os.path.join("CardLists", f"{card_name}.png")
+    if os.path.exists(card_path):
+        try:
+            original_image = pygame.image.load(card_path)
+            resized_image = pygame.transform.scale(original_image, (width, height))
+            return resized_image
+        except pygame.error as e:
+            print(f"Error loading card image {card_name}.png: {e}")
+            return None
+    return None
+
+# --- FUNGSI BANTU UI ---
+
+def draw_glossy_button(surface, rect, color, highlight_color, text, text_color):
+    """Menggambar tombol dengan efek glossy sederhana dan ukuran yang proporsional."""
+    border_radius = 5
+    pygame.draw.rect(surface, color, rect, border_radius=border_radius)
+    highlight_rect = pygame.Rect(rect.x + 3, rect.y + 3, rect.width - 6, rect.height / 3)
+    pygame.draw.rect(surface, highlight_color, highlight_rect, border_top_left_radius=border_radius, border_top_right_radius=border_radius)
+    pygame.draw.rect(surface, (0, 0, 0), rect, 2, border_radius=border_radius)
+    text_surface = font.render(text, True, text_color)
+    surface.blit(text_surface, (rect.x + (rect.width - text_surface.get_width()) // 2, 
+                                rect.y + (rect.height - text_surface.get_height()) // 2))
+
+def draw_text(surface, text, position, color=(0, 0, 0), use_title_font=False):
+    """Menggambar teks dengan posisi tengah."""
+    selected_font = title_font if use_title_font else font
+    font_surface = selected_font.render(text, True, color)
+    surface.blit(font_surface, (position[0] - font_surface.get_width() // 2, position[1]))
+
+
+# --- KELAS LOGIKA GAME ---
+
+class GOPSGame:
+    def __init__(self, max_rounds=3):
+        self.MAX_ROUNDS = max_rounds
+        self.reset_game()
+    
+    def reset_game(self):
+        """Reset the game state for a new round."""
+        
+        # PRIZE CARDS HANYA 1, 2, DAN 3
+        self.prize_cards = [i for i in range(1, self.MAX_ROUNDS + 1)] 
+        random.shuffle(self.prize_cards) 
+        
+        self.current_prize = None
+        self.player1_score_circles = [False] * 13 
+        self.player2_score_circles = [False] * 13
+        self.player1_total_score = 0
+        self.player2_total_score = 0
+        self.rounds_played = 0
+
+    def draw_prize(self):
+        """Draw the next prize card."""
+        if self.prize_cards:
+            self.current_prize = self.prize_cards.pop(0)
+            self.rounds_played += 1
+            return True
+        return False
+
+    def determine_winner(self, player1_bid, player2_bid):
+        """Determine winner of a round based on bids."""
+        if player1_bid > player2_bid:
+            return "Player 1"
+        elif player2_bid > player1_bid:
+            return "Player 2"
+        else:
+            return "Tie"
+
+    def update_results(self, winner):
+        """Update the game results after each round."""
+        if winner == "Player 1":
+            self.player1_score_circles[self.current_prize - 1] = True
+            self.player1_total_score += self.current_prize
+        elif winner == "Player 2":
+            self.player2_score_circles[self.current_prize - 1] = True
+            self.player2_total_score += self.current_prize
+
+
+# --- KELAS KAMERA & CV INTEGRATION ---
+
+class CameraWindow:
+    def __init__(self, model_path="poker_card_classifier.h5", indices_path="class_indices.json"):
+        self.cap = cv2.VideoCapture(1)
+        
+        try:
+            self.model = load_model(model_path)
+            with open(indices_path, "r") as json_file:
+                self.class_indices = json.load(json_file)
+            self.model_loaded = True
+        except Exception as e:
+            print(f"ERROR: Model or index file not found. Ensure '{model_path}' and '{indices_path}' exist. Error: {e}")
+            self.model = None
+            self.class_indices = None
+            self.model_loaded = False
+            
+        self.latest_frame = None
+        self.running = True
+        self.last_frame_processed_time = 0 
+
+        self.thread = threading.Thread(target=self.update_frames, daemon=True)
+        self.thread.start()
+
+    def update_frames(self):
+        """Continuously update the latest frame."""
+        while self.running:
+            ret, frame = self.cap.read()
+            if ret:
+                self.latest_frame = frame
+
+    def get_latest_frame(self):
+        """Retrieve the latest frame."""
+        return self.latest_frame
+
+    def detect_cards(self, frame):
+        """Detect cards and classify using the model (Aktif untuk Bid)."""
+        if self.model is None:
+            return []
+            
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, 50, 150)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        detected_cards = []
+        for contour in contours:
+            if cv2.contourArea(contour) < 10000:
+                continue
+
+            approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+            if len(approx) == 4:
+                pts_original = np.array([point[0] for point in approx], dtype=np.float32)
+                width, height = 200, 300
+                pts_transformed = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype=np.float32)
+                matrix = cv2.getPerspectiveTransform(pts_original, pts_transformed)
+                output_warped = cv2.warpPerspective(frame, matrix, (width, height))
+
+                processed_card = preprocess_card(output_warped)
+                prediction = self.model.predict(processed_card, verbose=0)
+                predicted_class = np.argmax(prediction)
+                class_name = list(self.class_indices.keys())[predicted_class]
+
+                detected_cards.append({
+                    'class_name': class_name,
+                    'location': approx,
+                    'warped_image': output_warped
+                })
+                break
+        return detected_cards
+
+    def release(self):
+        self.running = False
+        self.cap.release()
+
+
+# --- KELAS MAIN MENU ---
+
+class MainMenu:
+    def __init__(self):
+        self.running = True
+
+        try:
+            self.background = pygame.image.load("Background Table.jpg")
+            self.background = pygame.transform.scale(self.background, (SCREEN_WIDTH, SCREEN_HEIGHT))
+        except pygame.error:
+            print("Error: Background Table.jpg not found. Using solid color.")
+            self.background = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
+            self.background.fill((50, 50, 50)) 
+
+
+    def run(self):
+        while self.running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.running = False
+                    pygame.quit()
+                    sys.exit()
+                elif event.type == pygame.MOUSEBUTTONDOWN:
+                    mouse_pos = pygame.mouse.get_pos()
+                    
+                    if hasattr(self, 'start_button') and self.start_button.collidepoint(mouse_pos):
+                        self.running = False
+                        app = PygameApp(max_rounds=3) 
+                        app.main_loop() 
+                        return 
+                    elif hasattr(self, 'quit_button') and self.quit_button.collidepoint(mouse_pos):
+                        self.running = False
+                        pygame.quit()
+                        sys.exit()
+            
+            screen.blit(self.background, (0, 0)) 
+
+            # Gambar Judul dan Subjudul
+            TITLE_Y_POS = 70 
+
+            draw_text(screen, "GOPS", (SCREEN_WIDTH // 2, TITLE_Y_POS), (255, 255, 255), use_title_font=True)
+            
+            subtitle_y_pos = TITLE_Y_POS + title_font.size("GOPS")[1] + 5 
+            draw_text(screen, "Game Of Pure Strategy", (SCREEN_WIDTH // 2, subtitle_y_pos), (255, 255, 255))
+
+
+            # Gambar Tombol
+            BUTTONS_Y_START = 220 
+
+            self.start_button = pygame.Rect(SCREEN_WIDTH // 2 - 80, BUTTONS_Y_START, 160, 40)
+            self.quit_button = pygame.Rect(SCREEN_WIDTH // 2 - 80, BUTTONS_Y_START + 60, 160, 40) 
+
+            draw_glossy_button(screen, self.start_button, (0, 180, 0), (0, 255, 0), "Start", (0, 0, 0))
+            draw_glossy_button(screen, self.quit_button, (180, 0, 0), (255, 0, 0), "Quit", (255, 255, 255))
+            
+            pygame.display.flip()
+
+
+# --- KELAS APLIKASI UTAMA (GAMEPLAY 2P) ---
+
+class PygameApp:
+    CAMERA_WIDTH = 160
+    CAMERA_HEIGHT = 120
+    CAMERA_X = SCREEN_WIDTH // 2 - 80
+    CAMERA_Y = 160
+
+    def __init__(self, max_rounds):
+        self.clock = pygame.time.Clock()
+        self.camera_window = CameraWindow()
+        self.game = GOPSGame(max_rounds=max_rounds)
+        self.running = True
+        
+        self.player1_bid_value = None    
+        self.player2_bid_value = None    
+        self.player1_used_bids = []      
+        self.player2_used_bids = []      
+        
+        self.player1_card_image = None
+        self.player2_card_image = None
+        
+        self.round_state = "PLAYER1_BID" 
+        self.reveal_time = None
+        self.result_display_time = None 
+        self.round_winner = None
+        self.MAX_ROUNDS = max_rounds
+        self.bid_transition_start_time = None # Waktu mulai jeda antar bid
+
+
+    def draw_circle_row(self, y_position, circle_states, color_filled, color_hollow, is_player_row=True, radius=10, spacing=5):
+        """Draws circles based on total rounds played (3 circles max for visual progress)."""
+        
+        total_width = self.MAX_ROUNDS * (2 * radius + spacing) - spacing
+        start_x = (SCREEN_WIDTH - total_width) // 2
+        
+        for i in range(self.MAX_ROUNDS): 
+            x_position = start_x + i * (2 * radius + spacing)
+            
+            # Teks urutan ronde (1, 2, 3)
+            value_text = str(i + 1)
+            text_y = y_position - 20 if y_position < SCREEN_HEIGHT / 2 else y_position + 10 
+            
+            text_surface = small_font.render(value_text, True, (0, 0, 0))
+            screen.blit(text_surface, (x_position - text_surface.get_width() // 2, text_y))
+            
+            # Pengecekan visual 3 ronde (0, 1, 2)
+            if circle_states[i]: 
+                pygame.draw.circle(screen, color_filled, (x_position, y_position), radius)
+            else:
+                pygame.draw.circle(screen, color_hollow, (x_position, y_position), radius, 2)
+
+
+    def main_loop(self):
+        """Main gameplay loop."""
+        self.game.draw_prize() 
+        
+        while self.running:
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    self.running = False
+                    break
+
+            screen.fill((211, 211, 211))
+
+            # Gambar UI Skor (Hanya 3 lingkaran)
+            self.draw_circle_row(y_position=35, circle_states=self.game.player1_score_circles,
+                                 color_filled=(255, 0, 0), color_hollow=(255, 0, 0), is_player_row=True)
+            self.draw_circle_row(y_position=SCREEN_HEIGHT - 35, circle_states=self.game.player2_score_circles,
+                                 color_filled=(0, 0, 255), color_hollow=(0, 0, 255), is_player_row=False)
+            
+            # Tampilkan Skor Total
+            draw_text(screen, f"P1 Score: {self.game.player1_total_score}", (SCREEN_WIDTH // 4, 65))
+            draw_text(screen, f"P2 Score: {self.game.player2_total_score}", (3 * SCREEN_WIDTH // 4, SCREEN_HEIGHT - 55))
+            
+            
+            # Tampilkan Hadiah
+            if self.game.current_prize:
+                draw_text(screen, f"PRIZE: {self.game.current_prize}", (SCREEN_WIDTH // 2, 70))
+
+            
+            # PROSES INPUT KAMERA BERGANTIAN
+            latest_frame = self.camera_window.get_latest_frame()
+            if latest_frame is not None:
+                self.handle_camera_frame_2p(latest_frame)
+
+            
+            # TAMPILAN KARTU BID
+            self.display_player1_card()
+            self.display_player2_card()
+
+            
+            # TAMPILAN PEMENANG
+            self.determine_and_display_winner_2p()
+
+            
+            # --- JEDA TRANSISI BID ---
+            if self.round_state == "TRANSITION" and pygame.time.get_ticks() >= self.bid_transition_start_time:
+                self.round_state = "PLAYER2_BID"
+                self.bid_transition_start_time = None
+
+
+            # --- RESET ROUND/GAME OVER ---
+            if self.game.rounds_played == self.MAX_ROUNDS and self.result_display_time is not None and pygame.time.get_ticks() >= self.result_display_time:
+                 self.tally_scores_and_display_winner()
+            else:
+                 self.reset_round_if_needed()
+
+            
+            pygame.display.flip()
+            self.clock.tick(30)
+
+        
+        self.camera_window.release()
+        pygame.quit()
+        sys.exit()
+        
+    def handle_camera_frame_2p(self, latest_frame):
+        """Handle feed kamera, deteksi kartu P1 dan P2 berdasarkan state."""
+        
+        # --- Bagian Display Kamera ---
+        try:
+            latest_frame = cv2.rotate(latest_frame, cv2.ROTATE_90_CLOCKWISE)
+            latest_frame = cv2.flip(latest_frame, 1)
+
+            frame_rgb = cv2.cvtColor(latest_frame, cv2.COLOR_BGR2RGB)
+            frame_surface = pygame.surfarray.make_surface(frame_rgb)
+            scaled_frame = pygame.transform.scale(frame_surface, (self.CAMERA_WIDTH, self.CAMERA_HEIGHT))
+            screen.blit(scaled_frame, (self.CAMERA_X, self.CAMERA_Y))
+        except Exception:
+            pygame.draw.rect(screen, (50, 50, 50), (self.CAMERA_X, self.CAMERA_Y, self.CAMERA_WIDTH, self.CAMERA_HEIGHT))
+            draw_text(screen, "CAMERA ERROR", (self.CAMERA_X + 80, self.CAMERA_Y + 70), (255, 0, 0))
+
+        
+        # --- Logika Deteksi dan Klasifikasi Bid ---
+        current_time = pygame.time.get_ticks()
+        
+        if current_time - self.camera_window.last_frame_processed_time < 500:
+            return 
+        self.camera_window.last_frame_processed_time = current_time
+
+        detected_cards = self.camera_window.detect_cards(latest_frame)
+        
+        if not detected_cards:
+            return
+
+        card_name = detected_cards[0]['class_name']
+        bid_value = CARD_NAME_TO_INT.get(card_name, 1) # Default ke 1 (Ace)
+
+        # 1. PLAYER 1 BID
+        if self.round_state == "PLAYER1_BID" and self.player1_bid_value is None:
+            if bid_value not in self.player1_used_bids:
+                self.player1_bid_value = bid_value
+                self.player1_used_bids.append(bid_value)
+                self.player1_card_image = load_card_image(card_name, 70, 100)
+                
+                # INI JEDA TRANSISI 5 DETIK
+                self.bid_transition_start_time = pygame.time.get_ticks() + 5000
+                self.round_state = "TRANSITION" 
+                print(f"P1 Bid Accepted: {bid_value}. Starting 5s transition to P2.")
+            else:
+                 print(f"P1: Card {bid_value} already used.")
+
+        # 2. PLAYER 2 BID (Hanya aktif setelah jeda transisi selesai)
+        elif self.round_state == "PLAYER2_BID" and self.player2_bid_value is None:
+            if bid_value not in self.player2_used_bids:
+                self.player2_bid_value = bid_value
+                self.player2_used_bids.append(bid_value)
+                self.player2_card_image = load_card_image(card_name, 70, 100)
+                
+                # INI JEDA REVEAL 5 DETIK
+                self.reveal_time = pygame.time.get_ticks() + 5000 
+                self.round_state = "REVEAL"
+                print(f"P2 Bid Accepted: {bid_value}. Revealing winner in 5s.")
+            else:
+                print(f"P2: Card {bid_value} already used.")
+
+    def display_player1_card(self):
+        """Render the P1 selected card, or a placeholder."""
+        x = SCREEN_WIDTH // 4
+        y = SCREEN_HEIGHT // 2 - 50 
+        CARD_W = 70
+        CARD_H = 100
+        
+        draw_text(screen, "PLAYER 1", (x, y - 30))
+        
+        if self.player1_bid_value:
+            if self.round_state == "REVEAL" and pygame.time.get_ticks() >= self.reveal_time:
+                 screen.blit(self.player1_card_image, (x - 35, y))
+                 draw_text(screen, f"Bid: {self.player1_bid_value}", (x, y + 110))
+            elif self.round_state == "TRANSITION" or self.round_state == "PLAYER2_BID" or self.round_state == "REVEAL":
+                 # Kartu P1 tetap tertutup saat P2 bid
+                 pygame.draw.rect(screen, (50, 50, 50), (x - CARD_W//2, y, CARD_W, CARD_H), 0)
+                 draw_text(screen, "BID PLACED", (x, y + CARD_H + 5), (255, 255, 255))
+            
+        else:
+            pygame.draw.rect(screen, (255, 255, 255), (x - CARD_W//2, y, CARD_W, CARD_H), 2)
+            draw_text(screen, "PLACE CARD", (x, y + CARD_H + 5))
+            
+        if self.round_state == "PLAYER1_BID":
+             draw_text(screen, "-> TURN <-", (x, y + 130), (0, 150, 0))
+        elif self.round_state == "TRANSITION":
+             # Tampilkan P1 kartu tertutup saat transisi
+             draw_text(screen, "WAITING P2", (x, y + 130), (150, 0, 0))
+
+
+    def display_player2_card(self):
+        """Render the P2 selected card, or a placeholder."""
+        x = 3 * SCREEN_WIDTH // 4
+        y = SCREEN_HEIGHT // 2 - 50 
+        CARD_W = 70
+        CARD_H = 100
+        
+        draw_text(screen, "PLAYER 2", (x, y - 30))
+
+        if self.player2_bid_value:
+             if self.round_state == "REVEAL" and pygame.time.get_ticks() >= self.reveal_time:
+                 screen.blit(self.player2_card_image, (x - 35, y))
+                 draw_text(screen, f"Bid: {self.player2_bid_value}", (x, y + 110))
+             else:
+                 pygame.draw.rect(screen, (50, 50, 50), (x - CARD_W//2, y, CARD_W, CARD_H), 0)
+                 draw_text(screen, "BID PLACED", (x, y + CARD_H + 5), (255, 255, 255))
+        else:
+            pygame.draw.rect(screen, (255, 255, 255), (x - CARD_W//2, y, CARD_W, CARD_H), 2)
+            draw_text(screen, "PLACE CARD", (x, y + CARD_H + 5))
+            
+        if self.round_state == "PLAYER2_BID":
+             draw_text(screen, "-> TURN <-", (x, y + 130), (0, 150, 0))
+        elif self.round_state == "TRANSITION":
+            # Timer hitung mundur 5 detik
+            remaining_time = max(0, (self.bid_transition_start_time - pygame.time.get_ticks()) / 1000)
+            draw_text(screen, f"P2 TURN IN {remaining_time:.1f}s", (x, y + 130), (150, 0, 0))
+
+
+    def determine_and_display_winner_2p(self):
+        """Determine the round's winner and display the result."""
+        if self.round_state == "REVEAL" and pygame.time.get_ticks() >= self.reveal_time:
+            if not self.result_display_time:
+                
+                winner = self.game.determine_winner(self.player1_bid_value, self.player2_bid_value)
+                self.game.update_results(winner) 
+                self.round_winner = winner
+                
+                # INI JEDA TAMPILAN HASIL 5 DETIK
+                self.result_display_time = pygame.time.get_ticks() + 5000 
+
+            
+            if self.round_winner:
+                color = (0, 128, 0) if self.round_winner != "Tie" else (150, 150, 0)
+                draw_text(screen, f"WINNER: {self.round_winner} won {self.game.current_prize}", (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 + 10))
+
+
+    def reset_round_if_needed(self):
+        """Reset the round if the result was displayed long enough."""
+        if self.result_display_time and pygame.time.get_ticks() >= self.result_display_time:
+            
+            if self.game.draw_prize():
+                self.player1_bid_value = None
+                self.player2_bid_value = None
+                self.player1_card_image = None
+                self.player2_card_image = None
+                self.reveal_time = None
+                self.result_display_time = None
+                self.round_winner = None
+                self.round_state = "PLAYER1_BID" # Mulai giliran P1 lagi
+            
+
+    def tally_scores_and_display_winner(self):
+            """Tally scores and determine the overall winner when the game ends."""
+            player1_score = self.game.player1_total_score
+            player2_score = self.game.player2_total_score
+            
+            if player1_score > player2_score:
+                overall_winner = "Player 1"
+            elif player2_score > player1_score:
+                overall_winner = "Player 2"
+            else:
+                overall_winner = "It's a draw!"
+
+            draw_text(screen, f"GAME OVER! Winner: {overall_winner}", 
+                            (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 - 50), 
+                            color=(0, 128, 0))
+            draw_text(screen, f"Final Score: P1 {player1_score} - P2 {player2_score}", 
+                            (SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2), 
+                            color=(0, 0, 0))
+
+
+            quit_button = pygame.Rect(SCREEN_WIDTH // 2 - 80, SCREEN_HEIGHT // 2 + 80, 160, 40)
+            pygame.draw.rect(screen, (255, 0, 0), quit_button) 
+            quit_text = font.render("Quit", True, (0, 0, 0))
+            screen.blit(quit_text, (quit_button.x + 35, quit_button.y + 5))
+
+            pygame.display.flip()
+
+            while True:
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        pygame.quit()
+                        sys.exit()
+
+                    elif event.type == pygame.MOUSEBUTTONDOWN:
+                        mouse_pos = pygame.mouse.get_pos()
+                        if quit_button.collidepoint(mouse_pos):
+                            pygame.quit()
+                            sys.exit()
+
+
+# --- LOOP UTAMA (DRIVER) ---
+
+if __name__ == "__main__":
+    while True:
+        main_menu = MainMenu()
+        main_menu.run()
+        
+        break 
+
+pygame.quit()
+sys.exit()
